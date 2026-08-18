@@ -44,13 +44,13 @@ export interface DeviceState {
   last_update: string;
 }
 
-export interface ZoneAlias {
-  zone_label: string;
-  num_zone: string;
-}
-
-export interface ZoneAliases {
-  [deviceId: string]: ZoneAlias;
+/**
+ * Zone number -> zone name, as reported by the controller itself via
+ * `machine/zone/edit_all`.  The controller only sends this when the zone
+ * list changes, so the table is persisted and survives restarts.
+ */
+export interface ZoneTable {
+  [numZone: string]: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,6 +75,22 @@ const FIELD_MAP: Record<string, keyof DeviceState> = {
   '33': 'heating_up',
 };
 
+/**
+ * Resolve which zone a device belongs to.
+ *
+ * Key "4" of a device/edit payload holds the zone number, and the device ID
+ * mirrors it: `C00N-xxx` is zone N (the `xxx` suffix is the pairing order).
+ * Both sources have agreed on every payload observed, so the ID is a safe
+ * fallback when the key is missing.
+ */
+function zoneOf(key4: string | undefined, deviceId: string): string {
+  if (key4 !== undefined && key4 !== null && String(key4) !== '') {
+    return String(key4);
+  }
+  const match = /^C(\d+)-/.exec(deviceId);
+  return match ? String(parseInt(match[1], 10)) : '';
+}
+
 // ---------------------------------------------------------------------------
 // StateManager
 // ---------------------------------------------------------------------------
@@ -86,24 +102,24 @@ export interface StateManagerEvents {
 export class StateManager extends EventEmitter {
   private readonly stateDir: string;
   private readonly devicesPath: string;
-  private readonly aliasesPath: string;
+  private readonly zonesPath: string;
 
   private devices: Record<string, DeviceState> = {};
-  private aliases: ZoneAliases = {};
+  private zones: ZoneTable = {};
   private pendingCommands = new Map<string, Record<string, string>>();
 
   constructor(stateDir: string) {
     super();
     this.stateDir = stateDir;
     this.devicesPath = join(stateDir, 'devices.json');
-    this.aliasesPath = join(stateDir, 'zone_aliases.json');
+    this.zonesPath = join(stateDir, 'zones.json');
   }
 
   // -----------------------------------------------------------------------
   // Persistence
   // -----------------------------------------------------------------------
 
-  /** Load state and aliases from disk. Missing files are silently ignored. */
+  /** Load state and the zone table from disk. Missing files are ignored. */
   load(): void {
     // Ensure state directory exists
     if (!existsSync(this.stateDir)) {
@@ -124,29 +140,40 @@ export class StateManager extends EventEmitter {
       }
     }
 
-    // Load zone aliases
-    if (existsSync(this.aliasesPath)) {
+    // Load the last known zone table.  The controller only re-sends the zone
+    // list when it changes, so without this a restart would leave every zone
+    // nameless until the next rename.
+    if (existsSync(this.zonesPath)) {
       try {
-        const raw = readFileSync(this.aliasesPath, 'utf-8');
+        const raw = readFileSync(this.zonesPath, 'utf-8');
         const parsed: unknown = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          this.aliases = parsed as ZoneAliases;
+          this.zones = parsed as ZoneTable;
         }
       } catch {
-        this.aliases = {};
+        this.zones = {};
       }
     }
   }
 
   /** Atomically persist current device state to disk. */
   save(): void {
+    this.writeAtomic(this.devicesPath, this.devices);
+  }
+
+  /** Atomically persist the zone table to disk. */
+  saveZones(): void {
+    this.writeAtomic(this.zonesPath, this.zones);
+  }
+
+  private writeAtomic(path: string, value: unknown): void {
     if (!existsSync(this.stateDir)) {
       mkdirSync(this.stateDir, { recursive: true });
     }
 
-    const tmpPath = this.devicesPath + '.tmp';
-    writeFileSync(tmpPath, JSON.stringify(this.devices, null, 2), 'utf-8');
-    renameSync(tmpPath, this.devicesPath);
+    const tmpPath = path + '.tmp';
+    writeFileSync(tmpPath, JSON.stringify(value, null, 2), 'utf-8');
+    renameSync(tmpPath, path);
   }
 
   // -----------------------------------------------------------------------
@@ -180,14 +207,14 @@ export class StateManager extends EventEmitter {
       }
     }
 
-    // Apply zone alias if one is configured
-    const alias = this.aliases[deviceId];
-    if (alias) {
-      existing.zone_label = alias.zone_label;
-      existing.num_zone = alias.num_zone;
-    }
+    // Zone membership comes from the controller, not from local config:
+    // key "4" carries the zone number, and it is mirrored in the device ID
+    // (`C00N-xxx` -> zone N) which we fall back to if the key is absent.
+    existing.num_zone = zoneOf(payload['4'], deviceId);
+    existing.zone_label = this.zones[existing.num_zone] ?? '';
 
-    // Derive the display label: prefer zone alias, fall back to reported
+    // Derive the display label: prefer the zone name, fall back to the
+    // radiator's own label (often a factory default like "Heating").
     existing.label = existing.zone_label || existing.reported_label;
 
     // Store the full payload as a template for future set-temperature calls
@@ -208,9 +235,60 @@ export class StateManager extends EventEmitter {
     return deviceId;
   }
 
+  /**
+   * Update the zone table from an intercepted "zone edit_all" payload — the
+   * controller's own zone list, i.e. the names the user set in the app.
+   *
+   * The payload is `{"1": <token>, "data": [{"2": <num>, "3": <name>}, …]}`.
+   * Devices already known are relabelled in place so a rename in the app
+   * propagates without waiting for the next device report.
+   *
+   * @returns The device IDs whose label changed.
+   */
+  updateFromZoneEditAll(data: Array<Record<string, string>>): string[] {
+    const next: ZoneTable = {};
+    for (const zone of data) {
+      const num = zone['2'];
+      const name = zone['3'];
+      if (num && name) next[String(num)] = String(name);
+    }
+    if (!Object.keys(next).length) return [];
+
+    const unchanged =
+      JSON.stringify(next) === JSON.stringify(this.zones);
+    if (unchanged) return [];
+
+    this.zones = next;
+    this.saveZones();
+    console.log(
+      `[state] zones updated: ${Object.entries(next).map(([n, l]) => `${n}=${l}`).join(', ')}`,
+    );
+
+    // Re-label devices we already know about
+    const relabelled: string[] = [];
+    for (const [deviceId, device] of Object.entries(this.devices)) {
+      const label = this.zones[device.num_zone] ?? '';
+      if (label === device.zone_label) continue;
+      device.zone_label = label;
+      device.label = label || device.reported_label;
+      relabelled.push(deviceId);
+    }
+    if (relabelled.length) {
+      this.save();
+      for (const deviceId of relabelled) {
+        this.emit('deviceUpdate', deviceId, this.devices[deviceId]);
+      }
+    }
+    return relabelled;
+  }
+
   // -----------------------------------------------------------------------
   // Getters
   // -----------------------------------------------------------------------
+
+  getZones(): ZoneTable {
+    return this.zones;
+  }
 
   getDevice(deviceId: string): DeviceState | undefined {
     return this.devices[deviceId];

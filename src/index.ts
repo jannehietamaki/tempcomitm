@@ -147,6 +147,16 @@ async function main() {
     }
   });
 
+  // Wire up: the controller's own zone list -> zone names
+  proxy.on('zoneEditAll', ({ data }) => {
+    for (const deviceId of state.updateFromZoneEditAll(data)) {
+      const deviceState = state.getDevice(deviceId);
+      if (deviceState) {
+        mqtt.publishDeviceState(deviceId, deviceState);
+      }
+    }
+  });
+
   // Initialize MQTT bridge
   const mqtt = new MqttBridge({ url: config.mqttUrl, prefix: config.mqttPrefix });
 

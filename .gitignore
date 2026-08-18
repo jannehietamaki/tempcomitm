@@ -2,6 +2,7 @@ node_modules/
 dist/
 logs/
 state/devices.json
-state/zone_aliases.json
+state/zones.json
 .env
 *.tgz
+state/devices.json.backup-*

@@ -144,6 +144,7 @@ export class TempcoProxy extends EventEmitter {
           // Always emit deviceEdit from the ORIGINAL path (what the controller sent)
           // so we can detect when the controller actually accepts the new value
           this.maybeEmitDeviceEdit(req.path);
+          this.maybeEmitZoneEditAll(req.path);
         }
         // Forward any remaining buffered data that hasn't formed a complete request yet
         if (!forwarded && reqParser.bufferedBytes > 0) {
@@ -295,6 +296,32 @@ export class TempcoProxy extends EventEmitter {
       const decoded = decodeURIComponent(raw);
       const payload = JSON.parse(decoded);
       this.emit('deviceEdit', { payload, timestamp: new Date().toISOString() });
+    } catch {
+      // not valid JSON -- ignore
+    }
+  }
+
+  /**
+   * If the path contains /machine/zone/edit_all/, extract the controller's
+   * zone list and emit a 'zoneEditAll' event.
+   *
+   * The controller sends this whenever the zone list changes (rename, new
+   * zone, re-pair), percent-encoded, as
+   * `{"1": <token>, "data": [{"2": "1", "3": "Olkkari"}, …]}`.
+   */
+  private maybeEmitZoneEditAll(path: string): void {
+    const marker = '/machine/zone/edit_all/';
+    const idx = path.indexOf(marker);
+    if (idx === -1) return;
+
+    const raw = path.substring(idx + marker.length);
+    try {
+      const decoded = decodeURIComponent(raw);
+      const payload = JSON.parse(decoded);
+      const data = payload?.data;
+      if (Array.isArray(data)) {
+        this.emit('zoneEditAll', { data, timestamp: new Date().toISOString() });
+      }
     } catch {
       // not valid JSON -- ignore
     }

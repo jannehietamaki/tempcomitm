@@ -20,7 +20,7 @@ The controllers continue to function normally with the cloud service while tempc
 - **MQTT Integration** -- Publish device state and accept commands (compatible with Home Assistant, openHAB, etc.)
 - **Holiday Mode** -- Toggle holiday/away mode per device
 - **Transaction Logging** -- Full request/response logs for protocol analysis
-- **State Persistence** -- Device state and zone aliases saved to disk across restarts
+- **State Persistence** -- Device state and the controller's zone list saved to disk across restarts
 - **Docker Ready** -- Multi-stage Dockerfile for minimal production images
 
 ## How Temperature Control Works
