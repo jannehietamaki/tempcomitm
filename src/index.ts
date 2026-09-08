@@ -194,7 +194,10 @@ async function main() {
   // Helper: queue a pending temperature command (mode-aware)
   function queueTemperature(source: string, deviceId: string, celsius: number) {
     const device = state.getDevice(deviceId);
-    if (!device) return;
+    if (!device) {
+      console.warn(`${source}: unknown device ${deviceId} — command dropped (known: ${Object.keys(state.getAllDevices()).join(', ')})`);
+      return;
+    }
 
     const mode = flag22ToMode(device.flag22);
     const targetKey = getTargetKey(device.flag22);
@@ -234,7 +237,10 @@ async function main() {
   function queueMode(source: string, deviceId: string, flag22: string) {
     console.log(`${source}: Set ${deviceId} mode flag22=${flag22} (${flag22ToMode(flag22)})`);
     const device = state.getDevice(deviceId);
-    if (!device) return;
+    if (!device) {
+      console.warn(`${source}: unknown device ${deviceId} — command dropped (known: ${Object.keys(state.getAllDevices()).join(', ')})`);
+      return;
+    }
     const targetKey = getTargetKey(flag22);
     const FIELD_FOR_KEY: Record<string, keyof typeof device> = {
       '7': 'comfort', '8': 'frost', '9': 'eco', '10': 'boost',
