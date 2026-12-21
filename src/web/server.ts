@@ -169,7 +169,7 @@ export class WebServer extends EventEmitter {
   private readonly html: string;
   private server: Server | null = null;
 
-  constructor(port: number, stateManager: StateManager) {
+  constructor(port: number, stateManager: StateManager, private host = '0.0.0.0') {
     super();
     this.port = port;
     this.stateManager = stateManager;
@@ -195,8 +195,8 @@ export class WebServer extends EventEmitter {
         reject(err);
       });
 
-      this.server.listen(this.port, () => {
-        console.log(`[web] listening on http://0.0.0.0:${this.port}`);
+      this.server.listen(this.port, this.host, () => {
+        console.log(`[web] listening on http://${this.host}:${this.port}`);
         resolve();
       });
     });

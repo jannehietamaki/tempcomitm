@@ -277,7 +277,7 @@ async function main() {
   });
 
   // Initialize web server
-  const web = new WebServer(config.webPort, state);
+  const web = new WebServer(config.webPort, state, config.webHost);
 
   // Wire up: Web UI commands
   web.on('setTemperature', (deviceId: string, celsius: number) => {
@@ -298,7 +298,7 @@ async function main() {
 
   console.log(`HTTP proxy: 0.0.0.0:${config.httpPort} -> ${config.upstreamHost}:${config.upstreamHttpPort}`);
   console.log(`HTTPS proxy: 0.0.0.0:${config.httpsPort} -> ${config.upstreamHttpsHost}:${config.upstreamHttpsPort}`);
-  console.log(`Web UI: http://0.0.0.0:${config.webPort}`);
+  console.log(`Web UI: http://${config.webHost}:${config.webPort}`);
   console.log(`MQTT: ${config.mqttUrl} (prefix: ${config.mqttPrefix})`);
 
   // Graceful shutdown

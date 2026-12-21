@@ -110,6 +110,7 @@ All configuration is done through environment variables. Copy `.env.example` to 
 | `TEMPCO_UPSTREAM_HTTPS_HOST` | `108.142.40.45` | Upstream HTTPS IP address |
 | `TEMPCO_UPSTREAM_HTTPS_PORT` | `443` | Upstream HTTPS port |
 | `TEMPCO_WEB_PORT` | `3000` | Web UI listen port |
+| `TEMPCO_WEB_HOST` | `0.0.0.0` | Web UI bind address (`127.0.0.1` = local only; use an SSH tunnel) |
 | `TEMPCO_MQTT_URL` | `mqtt://localhost:1883` | MQTT broker URL |
 | `TEMPCO_MQTT_PREFIX` | `tempco` | MQTT topic prefix |
 | `TEMPCO_DISABLE_LOG` | `false` | Disable transaction logging |

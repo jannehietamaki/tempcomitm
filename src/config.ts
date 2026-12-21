@@ -30,6 +30,7 @@ export interface Config {
   upstreamHttpsHost: string;
   upstreamHttpsPort: number;
   webPort: number;
+  webHost: string;
   logDir: string;
   disableLog: boolean;
   stateDir: string;
@@ -53,6 +54,7 @@ export const config: Config = {
   upstreamHttpsHost: envStr('TEMPCO_UPSTREAM_HTTPS_HOST', '108.142.40.45'),
   upstreamHttpsPort: envInt('TEMPCO_UPSTREAM_HTTPS_PORT', 443),
   webPort: envInt('TEMPCO_WEB_PORT', 3000),
+  webHost: envStr('TEMPCO_WEB_HOST', '0.0.0.0'),
   logDir: envStr('TEMPCO_LOG_DIR', 'logs'),
   disableLog: envBool('TEMPCO_DISABLE_LOG', false),
   stateDir: envStr('TEMPCO_STATE_DIR', 'state'),
