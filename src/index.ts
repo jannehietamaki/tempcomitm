@@ -189,6 +189,7 @@ async function main() {
     req.on('error', (err) => {
       console.log(`[upstream] device/edit ${deviceId} error: ${err.message}`);
     });
+    req.setTimeout(10000, () => req.destroy(new Error('timeout')));
   }
 
   // Helper: queue a pending temperature command (mode-aware)
@@ -286,6 +287,9 @@ async function main() {
   web.on('setMode', (deviceId: string, flag22: string) => {
     queueMode('Web', deviceId, flag22);
   });
+
+  // Cloud reachability -> MQTT ({prefix}/bridge/cloud)
+  proxy.on('cloud', (online: boolean) => mqtt.publishCloudStatus(online));
 
   // Start all services
   await proxy.start();

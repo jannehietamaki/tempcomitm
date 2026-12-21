@@ -1,7 +1,8 @@
 /**
  * TCP MITM proxy for Tempco/Purmo heating system traffic.
  *
- * - HTTP port: parses requests/responses, emits events, supports response mutation
+ * - HTTP port: parses requests/responses, emits events, supports response mutation;
+ *   answers the controller locally when the cloud is unreachable (see cloud.ts)
  * - HTTPS port: pure TCP passthrough (no TLS termination)
  */
 
@@ -9,6 +10,7 @@ import { createServer, Socket, Server } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { HttpParser, ParsedRequest, ParsedResponse } from './http-parser.js';
 import type { Config } from './config.js';
+import { buildLocalResponse } from './cloud.js';
 
 export interface Transaction {
   timestamp: string;
@@ -109,47 +111,168 @@ export class TempcoProxy extends EventEmitter {
     const clientAddr = `${clientSocket.remoteAddress}:${clientSocket.remotePort}`;
     console.log(`[proxy] connection from ${clientAddr}`);
 
-    const upstreamSocket = new Socket();
-    upstreamSocket.connect(
-      this.config.upstreamHttpPort,
-      this.config.upstreamHost,
-    );
+    const { localFallback, upstreamConnectTimeoutMs, upstreamResponseTimeoutMs } = this.config;
+
+    // Local mode: answer the controller ourselves instead of the cloud. Entered
+    // when the cloud can't be reached or doesn't answer in time; while the
+    // cloud is known to be down, new connections start in local mode.
+    let local = localFallback && Date.now() < this.upstreamDownUntil;
+    let upstreamSocket: Socket | null = null;
+    let connectTimer: NodeJS.Timeout | null = null;
+    let responseTimer: NodeJS.Timeout | null = null;
 
     const reqParser = new HttpParser();
     const respParser = new HttpParser();
     const pendingRequests: ParsedRequest[] = [];
+
+    const clearTimers = () => {
+      if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+      if (responseTimer) { clearTimeout(responseTimer); responseTimer = null; }
+    };
+
+    // Send a (possibly mutated) response to the controller and emit events.
+    const deliver = (matchedReq: ParsedRequest | undefined, resp: ParsedResponse, source: string) => {
+      const reqPath = matchedReq?.path ?? '';
+      if (reqPath.includes('/machine/')) {
+        console.log(`[proxy] <-- ${resp.status} (${source}) ${reqPath.substring(0, 80)}`);
+        console.log(`[proxy] body: ${resp.body.substring(0, 500)}`);
+      }
+      const outbound = this.maybeApplyMutation(matchedReq, resp);
+      try { clientSocket.write(outbound.raw); } catch { /* client may already be closed */ }
+      this.emit('response', outbound, clientAddr);
+      if (matchedReq) {
+        const transaction: Transaction = {
+          timestamp: new Date().toISOString(),
+          clientAddress: clientAddr,
+          request: matchedReq,
+          response: outbound,
+        };
+        this.emit('transaction', transaction);
+      }
+    };
+
+    const answerLocally = (req: ParsedRequest) => {
+      deliver(req, buildLocalResponse(req.path), 'local');
+    };
+
+    const goLocal = (reason: string) => {
+      if (local) return;
+      if (!localFallback) {
+        console.log(`[proxy] upstream problem (${clientAddr}): ${reason}`);
+        cleanup();
+        return;
+      }
+      local = true;
+      clearTimers();
+      this.markUpstreamDown(reason);
+      if (upstreamSocket) {
+        const s = upstreamSocket;
+        upstreamSocket = null;
+        s.removeAllListeners();
+        s.on('error', () => { /* ignore late errors */ });
+        s.destroy();
+      }
+      // Everything still waiting for the cloud gets a local answer, in order.
+      while (pendingRequests.length > 0) answerLocally(pendingRequests.shift()!);
+    };
+
+    const armResponseTimer = () => {
+      if (responseTimer || pendingRequests.length === 0) return;
+      responseTimer = setTimeout(() => {
+        responseTimer = null;
+        goLocal(`no response in ${upstreamResponseTimeoutMs} ms`);
+      }, upstreamResponseTimeoutMs);
+    };
+
+    const cleanup = () => {
+      clearTimers();
+      clientSocket.destroy();
+      upstreamSocket?.destroy();
+    };
+
+    if (!local) {
+      const sock = new Socket();
+      upstreamSocket = sock;
+      connectTimer = setTimeout(() => {
+        connectTimer = null;
+        goLocal(`connect timeout ${upstreamConnectTimeoutMs} ms`);
+      }, upstreamConnectTimeoutMs);
+      sock.connect(this.config.upstreamHttpPort, this.config.upstreamHost, () => {
+        if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+      });
+
+      // Upstream -> Client
+      sock.on('data', (chunk: Buffer) => {
+        try {
+          respParser.feedData(chunk);
+          let resp: ParsedResponse | null;
+          while ((resp = respParser.getResponse()) !== null) {
+            if (responseTimer) { clearTimeout(responseTimer); responseTimer = null; }
+            this.markUpstreamUp();
+            deliver(pendingRequests.shift(), resp, 'cloud');
+          }
+          armResponseTimer();
+        } catch (err) {
+          // Fallback: if parsing fails entirely, forward raw data so
+          // the connection is not broken.
+          try { clientSocket.write(chunk); } catch { /* ignore */ }
+          this.emit('error', new Error(`Response parse error: ${err}`));
+        }
+      });
+
+      sock.on('error', (err) => {
+        if (pendingRequests.length > 0 || connectTimer) {
+          goLocal(err.message);
+        } else {
+          console.log(`[proxy] upstream error (${clientAddr}): ${err.message}`);
+          if (localFallback) goLocal(err.message); else cleanup();
+        }
+      });
+
+      sock.on('end', () => {
+        if (local) return;
+        if (pendingRequests.length > 0) { goLocal('upstream closed with requests pending'); return; }
+        try { clientSocket.end(); } catch { /* ignore */ }
+      });
+
+      sock.on('close', () => {
+        if (local) return;
+        if (pendingRequests.length > 0) { goLocal('upstream closed with requests pending'); return; }
+        clearTimers();
+        clientSocket.destroy();
+      });
+    }
 
     // Client -> Upstream (parse first, mutate if needed, then forward)
     clientSocket.on('data', (chunk: Buffer) => {
       try {
         reqParser.feedData(chunk);
         let req: ParsedRequest | null;
-        let forwarded = false;
+        let parsedAny = false;
         while ((req = reqParser.getRequest()) !== null) {
-          console.log(`[proxy] ${clientAddr} ${req.method} ${req.path.substring(0, 120)}`);
+          parsedAny = true;
+          console.log(`[proxy] ${clientAddr} ${req.method} ${req.path.substring(0, 120)}${local ? ' [local]' : ''}`);
 
-          // Try to mutate the request path (e.g. inject pending values)
-          const mutatedPath = this.requestMutator?.(req.path) ?? null;
-          if (mutatedPath !== null) {
-            const mutatedRaw = rebuildRequestRaw(req.raw, mutatedPath);
-            try { upstreamSocket.write(mutatedRaw); } catch { /* closed */ }
-            console.log(`[proxy] mutated request for ${clientAddr}`);
-          } else {
-            try { upstreamSocket.write(req.raw); } catch { /* closed */ }
-          }
-          forwarded = true;
-
-          pendingRequests.push(req);
           this.emit('request', req, clientAddr);
           // Always emit deviceEdit from the ORIGINAL path (what the controller sent)
           // so we can detect when the controller actually accepts the new value
           this.maybeEmitDeviceEdit(req.path);
           this.maybeEmitZoneEditAll(req.path);
+
+          if (local || !upstreamSocket) {
+            answerLocally(req);
+            continue;
+          }
+
+          // Try to mutate the request path (e.g. inject pending values)
+          const mutatedPath = this.requestMutator?.(req.path) ?? null;
+          const out = mutatedPath !== null ? rebuildRequestRaw(req.raw, mutatedPath) : req.raw;
+          if (mutatedPath !== null) console.log(`[proxy] mutated request for ${clientAddr}`);
+          pendingRequests.push(req);
+          try { upstreamSocket.write(out); } catch { /* closed; error handler goes local */ }
+          armResponseTimer();
         }
-        // Forward any remaining buffered data that hasn't formed a complete request yet
-        if (!forwarded && reqParser.bufferedBytes > 0) {
-          // Data is being buffered; will be forwarded when complete
-        } else if (!forwarded) {
+        if (!parsedAny && reqParser.bufferedBytes === 0 && !local && upstreamSocket) {
           // No complete request parsed - forward raw chunk to keep connection alive
           try { upstreamSocket.write(chunk); } catch { /* closed */ }
         }
@@ -157,101 +280,57 @@ export class TempcoProxy extends EventEmitter {
         console.error(`[proxy] parse error from ${clientAddr}: ${err}`);
         this.emit('error', new Error(`Request parse error: ${err}`));
         // Fallback: forward raw data so connection isn't broken
-        try { upstreamSocket.write(chunk); } catch { /* closed */ }
+        if (!local && upstreamSocket) {
+          try { upstreamSocket.write(chunk); } catch { /* closed */ }
+        }
       }
     });
-
-    // Upstream -> Client
-    upstreamSocket.on('data', (chunk: Buffer) => {
-      try {
-        respParser.feedData(chunk);
-        let resp: ParsedResponse | null;
-        while ((resp = respParser.getResponse()) !== null) {
-          const matchedReq = pendingRequests.shift();
-
-          // Log response bodies for debugging
-          const reqPath = matchedReq?.path ?? '';
-          if (reqPath.includes('/machine/')) {
-            console.log(`[proxy] <-- ${resp.status} ${reqPath.substring(0, 80)}`);
-            console.log(`[proxy] body: ${resp.body.substring(0, 500)}`);
-          }
-
-          // Possibly mutate the response body
-          const outbound = this.maybeApplyMutation(matchedReq, resp);
-
-          try {
-            clientSocket.write(outbound.raw);
-          } catch {
-            // client may already be closed
-          }
-
-          this.emit('response', outbound, clientAddr);
-
-          if (matchedReq) {
-            const transaction: Transaction = {
-              timestamp: new Date().toISOString(),
-              clientAddress: clientAddr,
-              request: matchedReq,
-              response: outbound,
-            };
-            this.emit('transaction', transaction);
-          }
-        }
-
-        // If the parser has not yielded a complete response, forward
-        // the raw data directly so the client is not stalled.  This
-        // handles the case where a response is still being received.
-        if (respParser.bufferedBytes > 0) {
-          // Data is being buffered inside the parser; the client will
-          // receive it once the full response is parsed.  Nothing to
-          // do here -- the parser will yield it on the next chunk.
-        }
-      } catch (err) {
-        // Fallback: if parsing fails entirely, forward raw data so
-        // the connection is not broken.
-        try {
-          clientSocket.write(chunk);
-        } catch {
-          // ignore
-        }
-        this.emit('error', new Error(`Response parse error: ${err}`));
-      }
-    });
-
-    // Error / close handling
-    const cleanup = () => {
-      clientSocket.destroy();
-      upstreamSocket.destroy();
-    };
 
     clientSocket.on('error', (err) => {
       console.log(`[proxy] client error (${clientAddr}): ${err.message}`);
       cleanup();
     });
 
-    upstreamSocket.on('error', (err) => {
-      console.log(`[proxy] upstream error (${clientAddr}): ${err.message}`);
-      cleanup();
+    clientSocket.on('close', () => {
+      clearTimers();
+      upstreamSocket?.destroy();
     });
-
-    clientSocket.on('close', () => upstreamSocket.destroy());
-    upstreamSocket.on('close', () => clientSocket.destroy());
 
     clientSocket.on('end', () => {
-      try {
-        upstreamSocket.end();
-      } catch {
-        // ignore
+      if (upstreamSocket) {
+        try { upstreamSocket.end(); } catch { /* ignore */ }
+      } else {
+        try { clientSocket.end(); } catch { /* ignore */ }
       }
     });
+  }
 
-    upstreamSocket.on('end', () => {
-      try {
-        clientSocket.end();
-      } catch {
-        // ignore
-      }
-    });
+  // ── Cloud reachability ───────────────────────────────────────────────
+
+  /** null = unknown yet, true = cloud answering, false = answering locally */
+  private cloudOnline: boolean | null = null;
+  private upstreamDownUntil = 0;
+
+  private markUpstreamDown(reason: string): void {
+    this.upstreamDownUntil = Date.now() + this.config.upstreamRetryMs;
+    if (this.cloudOnline !== false) {
+      this.cloudOnline = false;
+      console.log(`[proxy] cloud unreachable (${reason}); answering the controller locally, retrying the cloud every ${Math.round(this.config.upstreamRetryMs / 1000)} s`);
+      this.emit('cloud', false, reason);
+    }
+  }
+
+  private markUpstreamUp(): void {
+    this.upstreamDownUntil = 0;
+    if (this.cloudOnline !== true) {
+      this.cloudOnline = true;
+      console.log('[proxy] cloud reachable');
+      this.emit('cloud', true, '');
+    }
+  }
+
+  isCloudOnline(): boolean | null {
+    return this.cloudOnline;
   }
 
   /**

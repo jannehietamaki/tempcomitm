@@ -35,6 +35,12 @@ export interface Config {
   stateDir: string;
   mqttUrl: string;
   mqttPrefix: string;
+  /** Answer the controller locally when the cloud is down (default on). */
+  localFallback: boolean;
+  upstreamConnectTimeoutMs: number;
+  upstreamResponseTimeoutMs: number;
+  /** While the cloud is down, try it again after this long. */
+  upstreamRetryMs: number;
 }
 
 export const config: Config = {
@@ -52,4 +58,8 @@ export const config: Config = {
   stateDir: envStr('TEMPCO_STATE_DIR', 'state'),
   mqttUrl: envStr('TEMPCO_MQTT_URL', 'mqtt://localhost:1883'),
   mqttPrefix: envStr('TEMPCO_MQTT_PREFIX', 'tempco'),
+  localFallback: envBool('TEMPCO_LOCAL_FALLBACK', true),
+  upstreamConnectTimeoutMs: envInt('TEMPCO_UPSTREAM_CONNECT_TIMEOUT_MS', 3000),
+  upstreamResponseTimeoutMs: envInt('TEMPCO_UPSTREAM_RESPONSE_TIMEOUT_MS', 5000),
+  upstreamRetryMs: envInt('TEMPCO_UPSTREAM_RETRY_MS', 60000),
 };

@@ -82,6 +82,9 @@ export class MqttBridge extends EventEmitter {
           'online',
           { qos: 1, retain: true },
         );
+        if (this.cloudState) {
+          this.client!.publish(`${prefix}/bridge/cloud`, this.cloudState, { qos: 1, retain: true });
+        }
 
         // Subscribe to command topics using wildcards
         const commandTopics = [
@@ -149,6 +152,19 @@ export class MqttBridge extends EventEmitter {
         },
       );
     });
+  }
+
+  private cloudState: 'online' | 'offline' | null = null;
+
+  /**
+   * Publish whether the LVI cloud is answering (`{prefix}/bridge/cloud`:
+   * online/offline, retained). Offline means the proxy is answering the
+   * controller itself; local control keeps working.
+   */
+  publishCloudStatus(online: boolean): void {
+    this.cloudState = online ? 'online' : 'offline';
+    if (!this.client || !this.connected) return;
+    this.client.publish(`${this.config.prefix}/bridge/cloud`, this.cloudState, { qos: 1, retain: true });
   }
 
   /**

@@ -16,6 +16,7 @@ The controllers continue to function normally with the cloud service while tempc
 - **Command Injection** -- Injects commands into controller query/check responses (mimics how the cloud delivers settings)
 - **Persistent Confirmation** -- Requires 3 consecutive matching device reports before confirming a change; automatically re-injects on revert
 - **Upstream Sync** -- Sends changes to the cloud server so both sides stay in sync
+- **Works Without the Cloud** -- If `e3.lvi.eu` is unreachable or doesn't answer, the proxy answers the controller itself, so local control keeps working during internet or cloud outages
 - **Web UI** -- Built-in dashboard for monitoring and controlling radiators
 - **MQTT Integration** -- Publish device state and accept commands (compatible with Home Assistant, openHAB, etc.)
 - **Holiday Mode** -- Toggle holiday/away mode per device
@@ -32,6 +33,20 @@ The Tempco controller polls the cloud via `/machine/query/check/` requests. Norm
 3. The controller picks up the command, applies it, and reports the new value via `device/edit`
 4. The proxy watches for 3 consecutive matching reports before considering the change confirmed
 5. If the controller reverts to an old value, the proxy re-injects the command automatically
+
+## Cloud Outages (Local Fallback)
+
+Every cloud response seen so far has the same shape, `{"code":"<c>","data":{"100":"<time>"}}`:
+`query/check` answers code `2` (nothing to do), `sandbox/get_current_timestamp` code `1`, and everything
+else (`device/edit`, `stats/insert`, `zone/edit_all`, ...) code `8`. `data["100"]` is the server's Unix time in
+seconds, 10 digits, each shifted by a fixed per-position offset (see `src/cloud.ts`).
+
+When the cloud refuses the connection, doesn't connect within `TEMPCO_UPSTREAM_CONNECT_TIMEOUT_MS`, or doesn't
+answer within `TEMPCO_UPSTREAM_RESPONSE_TIMEOUT_MS`, the proxy generates these responses locally. Command injection
+works the same way, because the local `code:"2"` goes through the same response mutator. While the cloud is down, new
+connections are answered locally right away, and the cloud is retried every `TEMPCO_UPSTREAM_RETRY_MS`.
+`{prefix}/bridge/cloud` reports `online`/`offline`. The cloud app doesn't see changes made during an outage
+until the controller reports again.
 
 ## Quick Start with Docker
 
@@ -100,6 +115,10 @@ All configuration is done through environment variables. Copy `.env.example` to 
 | `TEMPCO_DISABLE_LOG` | `false` | Disable transaction logging |
 | `TEMPCO_STATE_DIR` | `state` | Directory for persisted state files |
 | `TEMPCO_LOG_DIR` | `logs` | Directory for transaction logs |
+| `TEMPCO_LOCAL_FALLBACK` | `true` | Answer the controller locally when the cloud is unreachable |
+| `TEMPCO_UPSTREAM_CONNECT_TIMEOUT_MS` | `3000` | Give up connecting to the cloud after this long |
+| `TEMPCO_UPSTREAM_RESPONSE_TIMEOUT_MS` | `5000` | Answer locally if the cloud hasn't answered a request in this time |
+| `TEMPCO_UPSTREAM_RETRY_MS` | `60000` | While the cloud is down, retry it after this long |
 
 ## MQTT Topics
 
@@ -113,15 +132,17 @@ All topics use the configured prefix (default: `tempco`).
 | `{prefix}/zones/{deviceId}/temperature` | Number | Current air temperature (Celsius) |
 | `{prefix}/zones/{deviceId}/target` | Number | Target comfort temperature (Celsius) |
 | `{prefix}/zones/{deviceId}/power` | Number | Current power draw (watts) |
-| `{prefix}/zones/{deviceId}/holiday` | `on` / `off` | Holiday mode status |
+| `{prefix}/zones/{deviceId}/mode` | `comfort` / `off` / `antifreeze` / `eco` / `boost` / `program` | Active mode |
+| `{prefix}/zones/{deviceId}/heating` | `1` / `0` | Radiator currently heating |
 | `{prefix}/bridge/status` | `online` / `offline` | Bridge connection status (LWT) |
+| `{prefix}/bridge/cloud` | `online` / `offline` | Whether the LVI cloud is answering (offline = local fallback active) |
 
 ### Subscribed (commands)
 
 | Topic | Payload | Description |
 |---|---|---|
 | `{prefix}/zones/{deviceId}/target/set` | Number | Set target temperature in Celsius |
-| `{prefix}/zones/{deviceId}/holiday/set` | `on` / `off` / `true` / `false` / `1` / `0` | Enable or disable holiday mode |
+| `{prefix}/zones/{deviceId}/mode/set` | mode name (`comfort`, `antifreeze`, ...) or raw flag22 | Set mode |
 
 ## REST API
 
