@@ -15,6 +15,10 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { celsiusToRaw, rawToCelsius } from './temperature.js';
+
+/** Plausible room temperature range; readings outside it are dropped. */
+const AIR_MIN_C = -30;
+const AIR_MAX_C = 60;
 import { flag22ToMode, getTargetField } from './modes.js';
 
 // ---------------------------------------------------------------------------
@@ -202,6 +206,15 @@ export class StateManager extends EventEmitter {
     for (const [key, field] of Object.entries(FIELD_MAP)) {
       const value = payload[key];
       if (value !== undefined && value !== null) {
+        // A room reading outside -30..60 °C is a glitch (seen once: 100.2 °C
+        // between 18.3 °C samples); keep the previous value instead.
+        if (field === 'temperature_air') {
+          const c = rawToCelsius(String(value));
+          if (Number.isFinite(c) && (c < AIR_MIN_C || c > AIR_MAX_C)) {
+            console.warn(`[state] ${deviceId}: ignoring implausible air temperature ${c}°C (raw ${value})`);
+            continue;
+          }
+        }
         // All state values are stored as strings
         (existing as unknown as Record<string, unknown>)[field] = String(value);
       }
