@@ -1,3 +1,5 @@
+import { appendFileSync, existsSync, renameSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import http from 'node:http';
 import { TempcoProxy } from './proxy.js';
 import { StateManager } from './state.js';
@@ -154,6 +156,22 @@ async function main() {
       if (deviceState) {
         mqtt.publishDeviceState(deviceId, deviceState);
       }
+    }
+  });
+
+  // Controller statistics records -> MQTT + state/stats.jsonl (for decoding)
+  const statsPath = join(config.stateDir, 'stats.jsonl');
+  proxy.on('statsInsert', ({ records, timestamp }: { records: Record<string, string>; timestamp: string }) => {
+    try {
+      if (existsSync(statsPath) && statSync(statsPath).size > 20 * 1024 * 1024) {
+        renameSync(statsPath, statsPath + '.1');
+      }
+      appendFileSync(statsPath, JSON.stringify({ t: timestamp, records }) + '\n');
+    } catch (err) {
+      console.error(`[stats] write failed: ${err}`);
+    }
+    for (const [deviceId, hex] of Object.entries(records)) {
+      mqtt.publishStats(deviceId, hex, timestamp);
     }
   });
 

@@ -258,6 +258,7 @@ export class TempcoProxy extends EventEmitter {
           // so we can detect when the controller actually accepts the new value
           this.maybeEmitDeviceEdit(req.path);
           this.maybeEmitZoneEditAll(req.path);
+          this.maybeEmitStatsInsert(req.path);
 
           if (local || !upstreamSocket) {
             answerLocally(req);
@@ -400,6 +401,38 @@ export class TempcoProxy extends EventEmitter {
       const data = payload?.data;
       if (Array.isArray(data)) {
         this.emit('zoneEditAll', { data, timestamp: new Date().toISOString() });
+      }
+    } catch {
+      // not valid JSON -- ignore
+    }
+  }
+
+  /**
+   * If the path contains /machine/stats/insert/, extract the per-device
+   * statistics records and emit a 'statsInsert' event.
+   *
+   * Shape: `{"1": <token>, "3": [{"C001-000": "<80 hex chars>", …}]}`.
+   * Bytes 0-1 look like a record type and the zone number, bytes 2-3 the
+   * declared heater power in W (0x03E8 = 1000). The rest is not decoded yet
+   * (all zero in summer); the records are stored so it can be.
+   */
+  private maybeEmitStatsInsert(path: string): void {
+    const marker = '/machine/stats/insert/';
+    const idx = path.indexOf(marker);
+    if (idx === -1) return;
+
+    const raw = path.substring(idx + marker.length);
+    try {
+      const payload = JSON.parse(decodeURIComponent(raw));
+      const records: Record<string, string> = {};
+      for (const entry of Array.isArray(payload?.['3']) ? payload['3'] : []) {
+        if (!entry || typeof entry !== 'object') continue;
+        for (const [deviceId, hex] of Object.entries(entry)) {
+          if (typeof hex === 'string' && /^[0-9A-Fa-f]+$/.test(hex)) records[deviceId] = hex.toUpperCase();
+        }
+      }
+      if (Object.keys(records).length > 0) {
+        this.emit('statsInsert', { records, timestamp: new Date().toISOString() });
       }
     } catch {
       // not valid JSON -- ignore

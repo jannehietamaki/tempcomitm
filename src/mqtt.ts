@@ -168,6 +168,21 @@ export class MqttBridge extends EventEmitter {
   }
 
   /**
+   * Publish a raw statistics record from the controller
+   * (`{prefix}/zones/{id}/stats`, not retained): the hex string plus the
+   * declared power decoded from bytes 2-3.
+   */
+  publishStats(deviceId: string, hex: string, timestamp: string): void {
+    if (!this.client || !this.connected) return;
+    const declared = hex.length >= 8 ? parseInt(hex.substring(4, 8), 16) : null;
+    this.client.publish(
+      `${this.config.prefix}/zones/${deviceId}/stats`,
+      JSON.stringify({ raw: hex, declared_power_w: declared, timestamp }),
+      { qos: 0, retain: false },
+    );
+  }
+
+  /**
    * Publish the full device state to MQTT topics.
    *
    * Publishes both a JSON blob with all fields (including celsius conversions)
